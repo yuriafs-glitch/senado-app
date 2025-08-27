@@ -1,4 +1,4 @@
-# Senado Monitor — MVP (v2 com session_state + forms)
+# Senado Monitor — MVP (v3: colunas extras + enriquecimento sob demanda)
 # pip install streamlit requests xmltodict pandas
 import json
 from pathlib import Path
@@ -26,10 +26,12 @@ def _get(url: str, params: Optional[Dict[str, Any]] = None) -> Optional[Dict[str
         r.raise_for_status()
         return xmltodict.parse(r.text)
     except Exception as e:
-        st.error(f"Erro ao acessar {url}: {e}")
+        # mostra erro só em modo enriquecimento/pesquisa
+        st.info(f"Obs.: não foi possível acessar {url} ({e}).")
         return None
 
 # ------------- Camada de dados (API) -------------
+@st.cache_data(show_spinner=False, ttl=300)
 def pesquisar_materias(sigla: Optional[str] = None,
                        ano: Optional[int] = None,
                        palavra_chave: Optional[str] = None,
@@ -69,8 +71,13 @@ def pesquisar_materias(sigla: Optional[str] = None,
             "link_tramitacao": _clean_text(((m.get("LinkProcesso") or m.get("UrlTramitacao") or ""))),
         })
     df = pd.DataFrame(rows)
-    return df.reindex(columns=["codigo","sigla","numero","ano","ementa","autor","situacao","link_tramitacao"])
+    # colunas extras vazias (serão preenchidas no enriquecimento)
+    df["orgao_atual"] = ""
+    df["relator"] = ""
+    df["links_integra"] = ""
+    return df.reindex(columns=["codigo","sigla","numero","ano","ementa","autor","situacao","orgao_atual","relator","links_integra","link_tramitacao"])
 
+@st.cache_data(show_spinner=False, ttl=300)
 def situacao_atual(codigo: str) -> Dict[str, Any]:
     url = f"{BASE}/materia/situacaoatual/{codigo}"
     doc = _get(url)
@@ -86,28 +93,97 @@ def situacao_atual(codigo: str) -> Dict[str, Any]:
         "orgao": _clean_text(sit.get("DescricaoOrgao")),
     }
 
-def materias_atualizadas() -> pd.DataFrame:
-    url = f"{BASE}/materia/atualizadas"
+@st.cache_data(show_spinner=False, ttl=300)
+def relatoria_atual(codigo: str) -> str:
+    """
+    Tenta obter relator(a) atual. O serviço mais comum expõe /materia/relatorias/{codigo}.
+    Estruturas podem variar; tratamos os casos mais frequentes.
+    """
+    url = f"{BASE}/materia/relatorias/{codigo}"
     doc = _get(url)
     if not doc:
-        return pd.DataFrame()
-    raiz = doc.get("AtualizacoesMateria") or doc
-    itens = ((raiz.get("Materias") or {}).get("Materia"))
-    if itens is None:
-        return pd.DataFrame()
-    if isinstance(itens, dict):
-        itens = [itens]
-    rows = []
-    for m in itens:
-        rows.append({
-            "codigo": _clean_text(m.get("Codigo")),
-            "sigla": _clean_text(m.get("Sigla")),
-            "numero": _clean_text(m.get("Numero")),
-            "ano": _clean_text(m.get("Ano")),
-            "ultima_atualizacao": _clean_text(m.get("DataUltimaAtualizacao") or m.get("DataAtualizacao")),
-            "ementa": _clean_text(m.get("Ementa")),
-        })
-    return pd.DataFrame(rows)
+        return ""
+    raiz = doc.get("RelatoriasMateria") or doc
+    rels = (raiz.get("Relatorias") or raiz.get("Relatoria") or {})
+    # normaliza em lista
+    if isinstance(rels, dict):
+        # pode ser {"Relatoria": {...}} ou já o objeto
+        rels = rels.get("Relatoria", rels)
+    if isinstance(rels, dict):
+        rels = [rels]
+    if not isinstance(rels, list):
+        return ""
+    # busca a relatoria "Atual" quando houver indicador; senão a primeira
+    for r in rels:
+        ind = _clean_text(r.get("IndicadorRelatoriaAtual") or r.get("Atual"))
+        nome = _clean_text(((r.get("Relator") or {}).get("NomeSenador") or r.get("NomeRelator")))
+        if ind.upper() == "S" and nome:
+            return nome
+    # fallback
+    for r in rels:
+        nome = _clean_text(((r.get("Relator") or {}).get("NomeSenador") or r.get("NomeRelator")))
+        if nome:
+            return nome
+    return ""
+
+@st.cache_data(show_spinner=False, ttl=300)
+def textos_materia(codigo: str) -> List[str]:
+    """
+    Tenta obter links para textos/íntegra.
+    Serviço comum: /materia/textos/{codigo}.
+    Procuramos campos tipo Url/Link/UrlTexto/UrlIntegra.
+    Retorna uma lista de URLs (strings).
+    """
+    url = f"{BASE}/materia/textos/{codigo}"
+    doc = _get(url)
+    if not doc:
+        return []
+    raiz = doc.get("TextosMateria") or doc
+    txts = (raiz.get("Textos") or raiz.get("Texto") or {})
+    # normaliza
+    if isinstance(txts, dict):
+        txts = txts.get("Texto", txts)
+    if isinstance(txts, dict):
+        txts = [txts]
+    if not isinstance(txts, list):
+        return []
+    urls = []
+    for t in txts:
+        # tentativas de campos que costumam aparecer
+        for k in ("Url", "Link", "UrlTexto", "UrlIntegra", "UrlDownload"):
+            u = _clean_text(t.get(k))
+            if u:
+                urls.append(u)
+    # remove duplicados mantendo ordem
+    seen = set()
+    uniq = []
+    for u in urls:
+        if u not in seen:
+            seen.add(u); uniq.append(u)
+    return uniq
+
+def enrich_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    for i, row in df.iterrows():
+        cod = row.get("codigo")
+        if not cod: 
+            continue
+        # Órgão atual (via situação)
+        s = situacao_atual(cod)
+        if s:
+            df.at[i, "orgao_atual"] = s.get("orgao", "")
+            # atualiza situação se vier mais precisa
+            if s.get("descricao"):
+                df.at[i, "situacao"] = s["descricao"]
+        # Relatoria
+        rel = relatoria_atual(cod)
+        if rel:
+            df.at[i, "relator"] = rel
+        # Textos / íntegra
+        links = textos_materia(cod)
+        if links:
+            df.at[i, "links_integra"] = " | ".join(links[:3])  # mostra alguns; evita poluir
+    return df
 
 # ------------- Persistência (carteira) -------------
 def load_watchlist() -> Dict[str, Any]:
@@ -173,8 +249,6 @@ st.markdown("""
 # Estado persistente
 if "results_df" not in st.session_state:
     st.session_state.results_df = pd.DataFrame()
-if "selected_codes" not in st.session_state:
-    st.session_state.selected_codes = []
 
 # -------- Lateral: formulário de pesquisa --------
 with st.sidebar:
@@ -190,7 +264,7 @@ with st.sidebar:
         with c1:
             tramitando = st.checkbox("Somente tramitando", value=True)
         with c2:
-            indicador_atual = st.selectbox("Situação atual?", options=["(vazio)", "S", "N"], index=1)
+            indicador_atual = st.selectbox("Situação atual?", options=["(vazio)", "S", "N"], index=0)
             indicador_atual = None if indicador_atual == "(vazio)" else indicador_atual
         codigo_situacao = st.text_input("Código de Situação (opcional)", value="")
         submit_search = st.form_submit_button("🔎 Executar pesquisa")
@@ -210,15 +284,22 @@ with st.sidebar:
         else:
             st.success("Resultados atualizados.")
 
-# -------- Área principal: resultados persistidos --------
+# -------- Área principal: resultados --------
 df = st.session_state.results_df
 st.subheader("Resultados")
 if df.empty:
     st.info("Execute uma pesquisa para ver resultados.")
 else:
+    # Botão de enriquecimento (evita chamadas automáticas em lista grande)
+    if st.button("⚙️ Enriquecer colunas (órgão, relator, íntegra)"):
+        with st.spinner("Enriquecendo colunas para os itens listados..."):
+            df = enrich_dataframe(df)
+            st.session_state.results_df = df
+        st.success("Colunas enriquecidas.")
+
     st.dataframe(df, use_container_width=True)
 
-    # Formulário para adicionar à carteira (evita rerun ao selecionar)
+    # Formulário para adicionar à carteira
     st.markdown("### Adicionar à carteira")
     with st.form("add_form", clear_on_submit=True):
         options = list(df["codigo"])
